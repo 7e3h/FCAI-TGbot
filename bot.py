@@ -8,6 +8,7 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Mess
 import pandas as pd
 from openpyxl import Workbook
 from bs4 import BeautifulSoup
+import asyncio
 
 # Configure logging
 logging.basicConfig(
@@ -238,6 +239,8 @@ async def handle_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Clear user state
         if user_id in user_states:
             del user_states[user_id]
+        # Clear session cookies
+        session.cookies.clear()
     
     # Show login menu
     keyboard = [
@@ -420,15 +423,63 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data='back_to_menu')]])
             )
 
+async def get_login_token():
+    try:
+        # Add timeout parameter to prevent hanging
+        response = session.get(LOGIN_URL, timeout=10)
+        if response.status_code == 200:
+            # Extract token from the response HTML
+            soup = BeautifulSoup(response.text, 'html.parser')
+            token = soup.find('input', {'name': '__RequestVerificationToken'})['value']
+            return token
+    except requests.exceptions.Timeout:
+        logger.error("Connection to FCAI website timed out")
+        return None
+    except requests.exceptions.ConnectionError:
+        logger.error("Failed to connect to FCAI website")
+        return None
+    except Exception as e:
+        logger.error(f"Error getting login token: {e}")
+        return None
+    return None
+
 async def handle_student_credentials(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        email, password = update.message.text.split(':')
-        user_id = update.effective_user.id
+        # Get credentials from message
+        credentials = update.message.text.strip()
         
-        # Get login token first
-        token = await get_login_token()
+        # Check if the message contains both email and password
+        if ':' not in credentials:
+            await update.message.reply_text(
+                "الرجاء إدخال البريد الإلكتروني وكلمة المرور بالتنسيق الصحيح:\nemail:password",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
+            return
+        
+        email, password = credentials.split(':', 1)
+        email = email.strip()
+        password = password.strip()
+        
+        # Clear any existing session data
+        user_id = update.effective_user.id
+        if user_id in sessions:
+            del sessions[user_id]
+        session.cookies.clear()
+        
+        # Get login token first with retry logic
+        token = None
+        for attempt in range(3):  # Try 3 times
+            token = await get_login_token()
+            if token:
+                break
+            if attempt < 2:  # Don't wait on last attempt
+                await asyncio.sleep(1)  # Wait 1 second between attempts
+        
         if not token:
-            await update.message.reply_text("Failed to initialize login. Please try again.")
+            await update.message.reply_text(
+                "عذراً، لا يمكن الوصول إلى موقع الكلية حالياً. يرجى المحاولة مرة أخرى بعد قليل.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
             return
         
         # Prepare login data with correct format
@@ -450,100 +501,128 @@ async def handle_student_credentials(update: Update, context: ContextTypes.DEFAU
             'Upgrade-Insecure-Requests': '1'
         }
         
-        # Perform login
-        response = session.post(LOGIN_URL, data=login_data, headers=headers, allow_redirects=True)
+        # Perform login with timeout
+        try:
+            response = session.post(LOGIN_URL, data=login_data, headers=headers, allow_redirects=True, timeout=10)
+        except requests.exceptions.Timeout:
+            await update.message.reply_text(
+                "عذراً، انتهت مهلة الاتصال. يرجى المحاولة مرة أخرى.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
+            return
+        except requests.exceptions.ConnectionError:
+            await update.message.reply_text(
+                "عذراً، لا يمكن الوصول إلى موقع الكلية حالياً. يرجى المحاولة مرة أخرى بعد قليل.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
+            return
         
-        if response.status_code == 200 and "Invalid login attempt" not in response.text:
-            # Get student information
-            student_info_response = session.get(STUDENT_INFO_URL)
-            if student_info_response.status_code == 200:
-                # Parse student info from the response
-                soup = BeautifulSoup(student_info_response.text, 'html.parser')
-                
-                # Log the HTML content for debugging
-                logger.info(f"Student info page content: {student_info_response.text[:500]}...")
-                
-                # Extract student information
-                student_info = {}
-                
-                # Find all tables in the page
-                tables = soup.find_all('table')
-                for table in tables:
-                    rows = table.find_all('tr')
-                    for row in rows:
-                        cols = row.find_all(['td', 'th'])
-                        if len(cols) >= 2:
-                            label = cols[0].text.strip()
-                            value = cols[1].text.strip()
-                            
-                            # Map Arabic labels to English keys
-                            if 'الاسم' in label or 'اسم الطالب' in label:
-                                student_info['name'] = value
-                            elif 'الرقم القومي' in label:
-                                student_info['national_id'] = value
-                            elif 'الموبايل' in label or 'رقم الهاتف' in label:
-                                student_info['mobile'] = value
-                            elif 'الايميل' in label or 'البريد الإلكتروني' in label:
-                                student_info['email'] = value
-                            elif 'الفرقة' in label or 'المستوى' in label or 'البرنامج' in label:
-                                student_info['study_group'] = value
-                
-                # If we couldn't find the information in tables, try alternative methods
-                if not student_info.get('name'):
-                    # Try to find name in any element containing the email
-                    for element in soup.find_all(text=lambda t: email in str(t)):
-                        student_info['name'] = element.find_parent().text.strip()
-                        break
-                
-                if not student_info.get('study_group'):
-                    # Try to find study group in any element containing "المستوى" or "برنامج"
-                    for element in soup.find_all(text=lambda t: 'المستوى' in str(t) or 'برنامج' in str(t)):
-                        student_info['study_group'] = element.find_parent().text.strip()
-                        break
-                
-                # Set default values if information is missing
-                student_info['name'] = student_info.get('name', "Student")
-                student_info['study_group'] = student_info.get('study_group', "Not specified")
-                
-                # Store session data
-                sessions[user_id] = {
-                    'name': student_info['name'],
-                    'email': email,
-                    'study_group': student_info['study_group'],
-                    'telegram_username': update.effective_user.username,
-                    'national_id': student_info.get('national_id', ''),
-                    'mobile': student_info.get('mobile', '')
-                }
-                
-                # Save to Excel
-                save_to_excel(sessions[user_id])
-                
-                # Show main menu
-                await show_main_menu(update, context, sessions[user_id])
-                
-                user_states[user_id] = 'student_menu'
-            else:
-                logger.error(f"Failed to get student info. Status code: {student_info_response.status_code}")
-                await update.message.reply_text("Failed to fetch student information. Please try again.")
+        # Check for invalid login attempt
+        if ("Invalid login attempt" in response.text or 
+            "خطأ باسم المستخدم او كلمة المرور" in response.text or 
+            "&#x62E;&#x637;&#x623; &#x628;&#x627;&#x633;&#x645; &#x627;&#x644;&#x645;&#x633;&#x62E;&#x62F;&#x645; &#x627;&#x648; &#x643;&#x644;&#x645;&#x629; &#x627;&#x644;&#x645;&#x631;&#x648;&#x631;" in response.text or
+            "البريد الإلكتروني أو كلمة المرور غير صحيحة" in response.text):
+            logger.error(f"Invalid login attempt for email: {email}")
+            await update.message.reply_text(
+                "البريد الإلكتروني أو كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
+            return
+        
+        # Check if we're still on the login page after login attempt
+        if "Account/Login" in response.url or "Invalid login attempt" in response.text:
+            logger.error(f"Login failed - still on login page for email: {email}")
+            await update.message.reply_text(
+                "البريد الإلكتروني أو كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
+            return
+        
+        # Get student information
+        student_info_response = session.get(STUDENT_INFO_URL)
+        if student_info_response.status_code == 200 and "Account/Login" not in student_info_response.url:
+            # Parse student info from the response
+            soup = BeautifulSoup(student_info_response.text, 'html.parser')
+            
+            # Extract student information
+            student_info = {}
+            
+            # Find all tables in the page
+            tables = soup.find_all('table')
+            for table in tables:
+                rows = table.find_all('tr')
+                for row in rows:
+                    cols = row.find_all(['td', 'th'])
+                    if len(cols) >= 2:
+                        label = cols[0].text.strip()
+                        value = cols[1].text.strip()
+                        
+                        # Map Arabic labels to English keys
+                        if 'الاسم' in label or 'اسم الطالب' in label:
+                            student_info['name'] = value
+                        elif 'الرقم القومي' in label:
+                            student_info['national_id'] = value
+                        elif 'الموبايل' in label or 'رقم الهاتف' in label:
+                            student_info['mobile'] = value
+                        elif 'الايميل' in label or 'البريد الإلكتروني' in label:
+                            student_info['email'] = value
+                        elif 'الفرقة' in label or 'المستوى' in label or 'البرنامج' in label:
+                            student_info['study_group'] = value
+            
+            # If we couldn't find the information in tables, try alternative methods
+            if not student_info.get('name'):
+                # Try to find name in any element containing the email
+                for element in soup.find_all(text=lambda t: email in str(t)):
+                    student_info['name'] = element.find_parent().text.strip()
+                    break
+            
+            if not student_info.get('study_group'):
+                # Try to find study group in any element containing "المستوى" or "برنامج"
+                for element in soup.find_all(text=lambda t: 'المستوى' in str(t) or 'برنامج' in str(t)):
+                    student_info['study_group'] = element.find_parent().text.strip()
+                    break
+            
+            # Set default values if information is missing
+            student_info['name'] = student_info.get('name', "Student")
+            student_info['study_group'] = student_info.get('study_group', "Not specified")
+            
+            # Store session data
+            sessions[user_id] = {
+                'name': student_info['name'],
+                'email': email,
+                'study_group': student_info['study_group'],
+                'telegram_username': update.effective_user.username,
+                'national_id': student_info.get('national_id', ''),
+                'mobile': student_info.get('mobile', '')
+            }
+            
+            # Save to Excel
+            save_to_excel(sessions[user_id])
+            
+            # Clear user state
+            user_states.pop(user_id, None)
+            
+            # Show success message
+            await update.message.reply_text(
+                f"تم تسجيل الدخول بنجاح! مرحباً {student_info['name']}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الخروج", callback_data='logout')]])
+            )
+            
+            # Show main menu
+            await show_main_menu(update, context, sessions[user_id])
         else:
-            logger.error(f"Login failed. Response: {response.text[:200]}...")
-            await update.message.reply_text("Invalid credentials. Please try again.")
+            logger.error(f"Failed to get student info or invalid login. Status code: {student_info_response.status_code}")
+            await update.message.reply_text(
+                "البريد الإلكتروني أو كلمة المرور غير صحيحة. يرجى المحاولة مرة أخرى.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+            )
             
     except Exception as e:
         logger.error(f"Login error: {str(e)}")
-        await update.message.reply_text("An error occurred. Please try again.")
-
-async def get_login_token():
-    try:
-        response = session.get(LOGIN_URL)
-        if response.status_code == 200:
-            # Extract token from the response HTML
-            soup = BeautifulSoup(response.text, 'html.parser')
-            token = soup.find('input', {'name': '__RequestVerificationToken'})['value']
-            return token
-    except Exception as e:
-        logger.error(f"Error getting login token: {e}")
-    return None
+        await update.message.reply_text(
+            "حدث خطأ أثناء تسجيل الدخول. يرجى المحاولة مرة أخرى.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تسجيل الدخول", callback_data='student')]])
+        )
 
 def save_to_excel(user_data):
     try:
